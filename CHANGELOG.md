@@ -4,6 +4,20 @@ All notable changes to ridgewarden-linkdoctor are listed here. The format follow
 
 ## [Unreleased]
 
+### Added
+
+- Standing alerts for single points of failure: a site or link whose failure would cut sites off gets an info alert once it has lasted an hour, which stays open while it lasts and resolves once there is a second path. They are judged on the links that are up now, only the ones the app can be sure of go out, and `[links] spof_sites` sets how many sites a failure must cut off (0 for none). One that is only there while another link is down is named in that link's loss alert instead.
+- The single points of failure already there when this version first runs (or after an install, or losing its data) are recorded without a notice in its first hour and show on the Links page, so the upgrade doesn't send one alert for each.
+- Each end's receive rate and Babel metric are kept with the hourly history for 400 days and charted on the link page, with the latest values in its table and in `/api/links`. The first rollup after the upgrade fills them in from the raw samples still held, so the charts reach back up to 30 days; older hours have none.
+
+### Changed
+
+- Drift is fitted only between readings from the same hour on different days, so a daily swing in SNR no longer drowns out a slow loss. A fit now needs a week of readings (it was three days), with at least five at most hours of the day, so a few good or bad days aren't taken for a trend.
+
+### Fixed
+
+- Lists of sites read "North and Paso Robles", as the README shows, not "North, Paso Robles".
+
 ## [0.1.0] - 2026-11-20
 
 ### Added

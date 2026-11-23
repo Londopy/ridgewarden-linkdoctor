@@ -7,27 +7,27 @@
 [![Rust](https://img.shields.io/badge/rust-stable-orange)](https://www.rust-lang.org)
 [![Linux](https://img.shields.io/badge/platform-Linux%20(Pi%20%7C%20x86__64)-555)](#building-from-source)
 
-**Catch the AREDN link that's slowly dying before it fails.**
+**Long-term history of the links on an AREDN mesh, with plain-language alerts and a ranked list of what to fix on the next site visit.**
 
-A ridgewarden app that keeps long-term history of every link's quality on an AREDN mesh. It warns when a link drifts, flaps or looks knocked off its aim, checks the weather before blaming the hardware, lists the single points of failure, plans firmware upgrades from the far end in, and ranks what to fix on the next site visit, all in plain language.
+A ridgewarden app that keeps long-term history of the quality of each link the cores on an AREDN mesh can see. It warns when a link drifts, flaps or looks knocked off its aim, checks the weather before blaming the hardware, lists the single points of failure, plans firmware upgrades from the far end in, and ranks what to fix on the next site visit, all in plain language.
 
 It needs a [ridgewarden](https://github.com/Londopy/ridgewarden) core running on the same box. The core is the only part that polls the AREDN node and syncs with other sites; this app reads the core's event feed. Spec sheet 07 of the AREDN app suite.
 
 ## Features
 
-- Slow drift: "losing about 1.2 dB SNR a week, 5 in all since Nov 2". The trend is fitted with the Theil-Sen estimator over hourly medians, so a rain fade or a few odd readings don't drive it, and it is measured from the last radio change (a firmware update, or a note you add after realigning a dish).
+- Slow drift: "losing about 1.2 dB SNR a week, 5 in all since Nov 2". The trend is fitted with the Theil-Sen estimator over hourly medians, so a rain fade or a few odd readings don't drive it, and it is measured from the last radio change (a firmware update, or a note you add after realigning a dish). Readings are paired only with the same hour on other days (the seasonal Kendall slope), so the swing many links have between day and night can't drown out a slow loss. A trend needs a week of readings, with at least five at most hours of the day: over a few days, a run of good or bad propagation looks just like one.
 - Antenna aim: a link whose SNR stepped down and stayed down for a day, at both ends where both report, while the noise floor held and the other links at those sites didn't move, is called out as aim (a dish knocked or slipped) rather than interference. The link's SNR chart draws the level before and after the step. A step with a moving noise floor, at one end only, across a whole site, or with no other link to compare is explained as such instead. An aim alert stays open until the link is back within half a step of its old level or someone notes work on it.
 - Weather cross-check before drift and aim alerts: rain reported at the NWS station nearest either end, rain forecast for the hour, or a wet-antenna, front or ducting candidate from [ridgewarden-weather](https://github.com/Londopy/ridgewarden-weather) holds the alert until it has been dry for a day. Rain spells and weather app candidates are marked on the charts, and the workday list shows the next three days' forecast for each site.
 - One-way links: one end hears the other far better than the other way round, which usually points at a transmitter, cable or connector at one end.
 - Noise floor against the same hour of day over the past month, so new interference stands out from the daily cycle.
 - Flapping ("dropped 9 times in the last 24 h") and link loss with the time it happened. Drops caused by the polling itself don't count: polls that failed or timed out, a poll in which two or more links vanished together and the next poll listed them again, a missing neighbor the other end listed in its own polls just before and after (an LQM tracker hiccup), and drops in the half hour after a firmware change or radio work. The link page says how many were left out and why. A link is only called lost after two polls in a row without it.
-- Single points of failure ranked by risk: the sites each would cut off, weighted by what is already wrong with it. "If site Black Mtn fails, North and Paso Robles are cut off from Shack." A **What if** page shows the same for any site or link you pick.
+- Single points of failure ranked by risk: the sites each would cut off, weighted by what is already wrong with it. "If site Black Mtn fails, North and Paso Robles are cut off from Shack." A **What if** page shows the same for any site or link you pick. One that has lasted an hour also gets a standing alert, open for as long as it is the only path and resolved once there is another; if it fails, the alert stays open next to the loss alerts. One that is only there while another link is down is named in that link's loss alert instead.
 - **Next workday** list grouped by site: each problem is scored as how bad it is (0 to 3) times one plus the number of sites it affects, and sites are ordered by their total.
 - **Upgrade plan**: pick a target firmware and the sites to upgrade, and get the order that never cuts this site off from a node still waiting for its upgrade (the far end first), with what goes out of reach while each one restarts.
-- Planner expectations: where [ridgewarden-planner](https://github.com/Londopy/ridgewarden-planner) has published a prediction for a link, the link page reads "should be 25 dB, measures 18", the SNR chart draws the prediction, and a link 10 dB or more short goes on the workday list.
+- Planner expectations: [ridgewarden-planner](https://github.com/Londopy/ridgewarden-planner) publishes a predicted SNR for each measured RF link, so the link page reads "should be 25 dB, measures 18", the SNR chart draws the prediction, the All links table gets an Expected column, and a link 10 dB or more short says so in its summary and goes on the workday list.
 - **Track record**: how many lost links had a warning first, and whether the problems at a site cleared after a visit was noted there, so you can tell whether the app is earning its keep.
-- A page per link with SNR, quality and noise charts for 7 days, 30 days or a year, from each end, with firmware changes, notes and rain marked.
-- History: raw samples kept 30 days, hourly medians with 10th and 90th percentiles kept 400 days.
+- A page per link with SNR, quality, noise, receive rate and Babel metric charts for 7 days, 30 days or a year, from each end, with firmware changes, notes and rain marked.
+- History: raw samples kept 30 days; hourly medians (SNR with its 10th and 90th percentiles, quality, noise, receive rate and Babel metric) kept 400 days. Receive rate and Babel metric are new in this version: after an upgrade they are filled in from the raw samples still held, up to 30 days back.
 - Alerts to ntfy, Discord, any webhook or email, the same way as ridgewarden-health: one per problem, acknowledge links, repeats, quiet hours, maintenance windows and silences with a review date.
 - Says "partial picture" when some sites' links aren't visible, rather than guessing. Turn on the core's `[crawl]` to fill in links between sites without an agent.
 - `/api/links` returns the same data as JSON.
@@ -58,7 +58,7 @@ The pages are on `http://<pi>:8792/`: Links (single points of failure, the next 
 After a site visit, note what you did, so it shows on that link's charts and the track record can tell whether it fixed things:
 
 ```sh
-ridgewarden-linkdoctor note n0call-cuesta --to n0call-lopez "realigned the dish" --change
+ridgewarden-linkdoctor note tst-cuesta --to tst-lopez "realigned the dish" --change
 ```
 
 `--change` marks a change to the radio path, so the drift trend starts again from there. Notes are signed by your site's core and reach every site.
@@ -79,9 +79,10 @@ one_way_db = 10.0      # SNR gap between the two ends
 noise_rise_db = 6.0    # noise floor above the usual for that hour
 aim_step_db = 6.0      # SNR step down that stays a day with a steady noise floor
 below_plan_db = 10.0   # this far below the planner's prediction goes on the workday list
+spof_sites = 1         # a failure cutting off this many sites gets a standing alert; 0 for none
 
 [site_names]
-"n0call-cuesta" = "Cuesta Peak"
+"tst-cuesta" = "Cuesta Peak"
 
 [weather]
 user_agent = "ridgewarden-linkdoctor (ops@example.org)"   # turns the NWS check on
@@ -90,15 +91,17 @@ feed = true            # the weather app's candidates from the core's log
 dry_hours = 24         # 1 to 48
 
 [weather.stations]     # only where the nearest NWS station is the wrong one
-"n0call-cuesta" = "KSBP"
+"tst-cuesta" = "KSBP"
 
 [alerts]               # on one site only
 ntfy = "https://ntfy.sh/your-mesh-topic"
-public_url = "http://n0call-pi.local.mesh:8792"
+public_url = "http://tst-pi.local.mesh:8792"
 quiet_hours = "22-6"
 ```
 
-A lost link that cuts sites off is critical; everything else is a warning. Links below the planner's prediction go on the workday list but are not sent as alerts. See ridgewarden-health's README for every alert setting, including maintenance windows and silences.
+A lost link that cuts sites off is critical; a single point of failure is info; everything else is a warning. Links below the planner's prediction go on the workday list but are not sent as alerts. See ridgewarden-health's README for every alert setting, including maintenance windows and silences.
+
+Single points of failure are judged on the links that are up now, so a link nobody has reported for a while doesn't count as a second path. An alert opens once one has lasted an hour, so a link that drops for a few minutes doesn't raise one for everything it leaves hanging, and stays open while it lasts: it goes out once, and again every `repeat_hours` until acknowledged if you set that. One that is only there because another link is down gets no alert of its own; the loss alert for that link says "Until it is back, site Madonna is the only path to part of the mesh." The ones already there when the app first looks (in its first hour after an install, an upgrade or losing its data) are recorded without a notice and only show on the Links page. Raise `spof_sites` to 2 to leave out sites hanging on a single link, or silence them all until a review date with `matches = "only path"`: every such alert's title ends "only path to part of the mesh". They go out only for the ones the app can be sure of: a link between two sites that don't report their own links would be invisible, so where such sites sit on both sides of the cut, it shows on the page only. Turn on the core's `[crawl]` so every site's links are seen.
 
 The app believes only events from stations the core trusts: its own key, plus the keys listed under `[trust]` in `ridgewarden.toml`.
 
@@ -136,14 +139,16 @@ The systemd unit runs the app with `ProtectSystem=strict` and `NoNewPrivileges`,
 
 ### Planner predictions
 
-The app reads `planner.prediction` events from the core's log: `{"a": "<node>", "b": "<node>", "snr_db": 25.0, "model": "ITM", "calibrated": true}` (`model` and `calibrated` optional), the newest per link winning.
+ridgewarden-planner publishes the predicted SNR of each measured RF link, corrected by the other links, as a signed `planner.prediction` event: `{"a": "<node>", "b": "<node>", "snr_db": 25.0, "model": "ITM", "calibrated": true}`, again whenever it moves by more than 1 dB and once a day. This app reads them from the core's log, the newest per link winning, so every site whose core trusts the planner's site gets them with nothing to set up.
 
 ## Limits
 
-- The planner doesn't publish `planner.prediction` events yet, so expected against measured shows nothing until it does. The event is defined above.
+- Tested with unit tests and against ridgewarden-sim's simulated mesh only, not on real AREDN nodes, radios or a Pi in the field. Every alert, the aim check and the charts have only been seen on simulated data, from the simulator or the tests; the simulator reports a fixed receive rate and Babel metric, so those two charts have only been seen flat.
+- Whether it catches a weakening link before it fails, and whether a tower crew can plan a trip from the workday list (the spec's success measures), can only be shown on a real mesh over time. The Track record page counts the first.
 - The NWS check covers the United States only. Elsewhere, use the weather app or leave `[weather]` out.
 - In a long wet spell, drift and aim alerts wait until it has been dry for `dry_hours`. Lower it if your links don't mind rain.
 - The aim check needs a noise floor reading at the stepped end and at least one other link at either site to compare with; without both, a step shows on the chart but isn't called aim.
+- When a whole site goes off the air, its links are called lost only once its last good poll is older than `fresh_s` (960 s, 16 minutes, by default), because until then that poll still lists them. A link that drops between two working sites is called lost after two polls.
 - The thresholds come from the simulator and the spec, not from a season of real backbone data; expect to tune `[links]` once you have some.
 - Email through Postfix needs the drop-in above. Neither msmtp nor Postfix delivery has been tried on a real Pi from this repo.
 - Whether to work with aredn-distributed-monitor rather than compete with it, and whether to feed NewMeshMap, are questions for the people running those projects, not code.
