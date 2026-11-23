@@ -1,8 +1,13 @@
 //! Long-term link history. Raw samples are kept 30 days; each finished hour is rolled up
-//! per link end into `link_hours` (median, p10 and p90), kept 400 days. Firmware changes
-//! are remembered in `fw_changes` for chart markers and to restart drift measurement.
-//! These tables sit outside the projections, so a rebuild after a trust change doesn't
-//! lose history the core has already pruned.
+//! per link end into `link_hours` (median, p10 and p90) and `link_rates` (the rate the
+//! end receives at and its Babel metric for the link), both kept 400 days. Firmware
+//! changes are remembered in `fw_changes` for chart markers and to restart drift
+//! measurement. These tables sit outside the projections, so a rebuild after a trust
+//! change doesn't lose history the core has already pruned.
+//!
+//! `link_rates` is a table of its own so that a database made before it existed gains it
+//! from the schema alone: the status page and the planner keep this history too. The
+//! first rollup after that fills it in for the hours whose raw samples are still held.
 
 use std::collections::BTreeMap;
 
@@ -36,6 +41,16 @@ CREATE TABLE IF NOT EXISTS link_hours (
     noise     REAL,
     PRIMARY KEY (node, neighbor, hour)
 );
+CREATE TABLE IF NOT EXISTS link_rates (
+    node      TEXT NOT NULL,
+    neighbor  TEXT NOT NULL,
+    hour      INTEGER NOT NULL,
+    rx_rate   REAL,
+    metric    REAL,
+    PRIMARY KEY (node, neighbor, hour)
+);
+CREATE INDEX IF NOT EXISTS link_rates_hour ON link_rates (hour);
+CREATE TABLE IF NOT EXISTS link_rates_filled (id INTEGER PRIMARY KEY CHECK (id = 1));
 CREATE TABLE IF NOT EXISTS fw_changes (
     node     TEXT NOT NULL,
     ts       INTEGER NOT NULL,
@@ -64,6 +79,11 @@ pub struct Hour {
     pub quality: Option<f64>,
     pub nquality: Option<f64>,
     pub noise: Option<f64>,
+    /// the rate this end receives the other at, in Mbps; the other end's own receive rate
+    /// covers the other direction
+    pub rx_rate: Option<f64>,
+    /// Babel's metric at this end for its cheapest route through the other (lower is better)
+    pub metric: Option<f64>,
 }
 
 /// The value at fraction `q` of the sorted values (nearest rank).
@@ -84,6 +104,8 @@ type RawRow = (
     Option<f64>,
     Option<f64>,
     Option<f64>,
+    Option<f64>,
+    Option<f64>,
 );
 
 fn summarize(hour: i64, rows: &[&RawRow]) -> Hour {
@@ -99,6 +121,8 @@ fn summarize(hour: i64, rows: &[&RawRow]) -> Hour {
         quality: quantile(&mut col(|r| r.4), 0.5),
         nquality: quantile(&mut col(|r| r.5), 0.5),
         noise: quantile(&mut col(|r| r.6), 0.5),
+        rx_rate: quantile(&mut col(|r| r.7), 0.5),
+        metric: quantile(&mut col(|r| r.8), 0.5),
     }
 }
 
@@ -109,8 +133,8 @@ pub fn hours_from_raw(
     to: i64,
 ) -> Result<BTreeMap<(String, String), Vec<Hour>>> {
     let mut st = conn.prepare(
-        "SELECT node, neighbor, ts - (ts % 3600000), snr, quality, nquality, noise FROM link_samples
-         WHERE ts >= ?1 AND ts < ?2 ORDER BY node, neighbor, ts",
+        "SELECT node, neighbor, ts - (ts % 3600000), snr, quality, nquality, noise, rx_rate, metric
+         FROM link_samples WHERE ts >= ?1 AND ts < ?2 ORDER BY node, neighbor, ts",
     )?;
     let rows: Vec<RawRow> = st
         .query_map(params![from, to], |r| {
@@ -122,6 +146,8 @@ pub fn hours_from_raw(
                 r.get(4)?,
                 r.get(5)?,
                 r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
             ))
         })?
         .collect::<Result<_, _>>()?;
@@ -159,6 +185,7 @@ pub fn rollup(conn: &Connection, now: i64) -> Result<()> {
     // never rolled up: roll it, at any age. Rolled before: roll again only if it has gained
     // results, and not the oldest raw hour, which may be partly pruned already
     let from = now - now.rem_euclid(HOUR) - RAW_KEEP + HOUR;
+    fill_rates(conn, from)?;
     let stale: Vec<i64> = conn
         .prepare(
             "SELECT r.hour FROM
@@ -173,6 +200,7 @@ pub fn rollup(conn: &Connection, now: i64) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     for hour in stale {
         tx.execute("DELETE FROM link_hours WHERE hour = ?1", params![hour])?;
+        tx.execute("DELETE FROM link_rates WHERE hour = ?1", params![hour])?;
         for ((node, nb), hours) in hours_from_raw(conn, hour, hour + HOUR)? {
             for h in hours {
                 tx.execute(
@@ -184,6 +212,7 @@ pub fn rollup(conn: &Connection, now: i64) -> Result<()> {
                         h.nquality, h.noise
                     ],
                 )?;
+                put_rates(&tx, &node, &nb, &h)?;
             }
         }
     }
@@ -199,9 +228,48 @@ pub fn rollup(conn: &Connection, now: i64) -> Result<()> {
         params![now - HOURS_KEEP],
     )?;
     conn.execute(
+        "DELETE FROM link_rates WHERE hour < ?1",
+        params![now - HOURS_KEEP],
+    )?;
+    conn.execute(
         "DELETE FROM fw_changes WHERE ts < ?1",
         params![now - HOURS_KEEP],
     )?;
+    Ok(())
+}
+
+fn put_rates(conn: &Connection, node: &str, nb: &str, h: &Hour) -> Result<()> {
+    if h.rx_rate.is_some() || h.metric.is_some() {
+        conn.execute(
+            "INSERT OR IGNORE INTO link_rates (node, neighbor, hour, rx_rate, metric)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![node, nb, h.hour, h.rx_rate, h.metric],
+        )?;
+    }
+    Ok(())
+}
+
+/// Once, fill in `link_rates` for the hours rolled up before it existed, from `from` (the
+/// oldest whole hour of raw samples still held). Older hours stay without rates.
+fn fill_rates(conn: &Connection, mut from: i64) -> Result<()> {
+    let filled: i64 = conn.query_row("SELECT count(*) FROM link_rates_filled", [], |r| r.get(0))?;
+    if filled > 0 {
+        return Ok(());
+    }
+    let to = rolled_to(conn)?;
+    let tx = conn.unchecked_transaction()?;
+    // a day at a time, so a Pi never holds a month of raw samples at once
+    while from < to {
+        let end = (from + DAY).min(to);
+        for ((node, nb), hours) in hours_from_raw(conn, from, end)? {
+            for h in &hours {
+                put_rates(&tx, &node, &nb, h)?;
+            }
+        }
+        from = end;
+    }
+    tx.execute("INSERT INTO link_rates_filled (id) VALUES (1)", [])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -229,24 +297,39 @@ fn note_firmware(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Hourly history of one link end since `from`: rolled-up hours, then raw samples
-/// summarized on the fly for the hours not rolled up yet.
+/// A `link_hours` row read from column `i` on (hour, n, snr, p10, p90, quality,
+/// nquality, noise), without rates.
+fn hour_at(r: &rusqlite::Row, i: usize) -> rusqlite::Result<Hour> {
+    Ok(Hour {
+        hour: r.get(i)?,
+        n: r.get::<_, i64>(i + 1)? as usize,
+        snr: r.get(i + 2)?,
+        snr_p10: r.get(i + 3)?,
+        snr_p90: r.get(i + 4)?,
+        quality: r.get(i + 5)?,
+        nquality: r.get(i + 6)?,
+        noise: r.get(i + 7)?,
+        rx_rate: None,
+        metric: None,
+    })
+}
+
+/// Hourly history of one link end since `from`, with its rates, for the charts: rolled-up
+/// hours, then raw samples summarized on the fly for the hours not rolled up yet.
 pub fn hours(conn: &Connection, node: &str, nb: &str, from: i64, now: i64) -> Result<Vec<Hour>> {
     let mut st = conn.prepare(
-        "SELECT hour, n, snr, snr_p10, snr_p90, quality, nquality, noise FROM link_hours
-         WHERE node = ?1 AND neighbor = ?2 AND hour >= ?3 ORDER BY hour",
+        "SELECT h.hour, h.n, h.snr, h.snr_p10, h.snr_p90, h.quality, h.nquality, h.noise,
+                r.rx_rate, r.metric
+         FROM link_hours h LEFT JOIN link_rates r
+           ON r.node = h.node AND r.neighbor = h.neighbor AND r.hour = h.hour
+         WHERE h.node = ?1 AND h.neighbor = ?2 AND h.hour >= ?3 ORDER BY h.hour",
     )?;
     let mut out: Vec<Hour> = st
         .query_map(params![node, nb, from], |r| {
             Ok(Hour {
-                hour: r.get(0)?,
-                n: r.get::<_, i64>(1)? as usize,
-                snr: r.get(2)?,
-                snr_p10: r.get(3)?,
-                snr_p90: r.get(4)?,
-                quality: r.get(5)?,
-                nquality: r.get(6)?,
-                noise: r.get(7)?,
+                rx_rate: r.get(8)?,
+                metric: r.get(9)?,
+                ..hour_at(r, 0)?
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -259,30 +342,22 @@ pub fn hours(conn: &Connection, node: &str, nb: &str, from: i64, now: i64) -> Re
     Ok(out)
 }
 
-/// Every link end's hourly history since `from`, for analysis.
+/// Every link end's hourly history since `from`, for analysis, which has no use for the
+/// rolled-up rates.
 pub fn all_hours(
     conn: &Connection,
     from: i64,
     now: i64,
 ) -> Result<BTreeMap<(String, String), Vec<Hour>>> {
     let mut st = conn.prepare(
-        "SELECT node, neighbor, hour, n, snr, snr_p10, snr_p90, quality, nquality, noise FROM link_hours
-         WHERE hour >= ?1 ORDER BY node, neighbor, hour",
+        "SELECT node, neighbor, hour, n, snr, snr_p10, snr_p90, quality, nquality, noise
+         FROM link_hours WHERE hour >= ?1 ORDER BY node, neighbor, hour",
     )?;
     let mut out: BTreeMap<(String, String), Vec<Hour>> = BTreeMap::new();
     for r in st.query_map(params![from], |r| {
         Ok((
             (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
-            Hour {
-                hour: r.get(2)?,
-                n: r.get::<_, i64>(3)? as usize,
-                snr: r.get(4)?,
-                snr_p10: r.get(5)?,
-                snr_p90: r.get(6)?,
-                quality: r.get(7)?,
-                nquality: r.get(8)?,
-                noise: r.get(9)?,
-            },
+            hour_at(r, 2)?,
         ))
     })? {
         let (k, h) = r?;
@@ -396,6 +471,12 @@ impl Projection for Notes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ridgewarden_client::core::init_db;
+    use ridgewarden_client::mesh::Mesh;
+    use ridgewarden_client::mesh::testing::Fake;
+    use serde_json::json;
+
+    const NOW: i64 = 1_800_000_000_000;
 
     #[test]
     fn quantiles_pick_by_rank() {
@@ -404,5 +485,132 @@ mod tests {
         assert_eq!(quantile(&mut v, 0.1), Some(2.0));
         assert_eq!(quantile(&mut v, 0.9), Some(10.0));
         assert_eq!(quantile(&mut [], 0.5), None);
+    }
+
+    #[test]
+    fn receive_rate_and_babel_metric_outlast_the_raw_samples() {
+        let mut l = Fake::new(vec![Box::new(Mesh), Box::new(Notes)]);
+        let mut t = NOW - 3 * DAY;
+        let mut i = 0;
+        while t < NOW {
+            let (rx, metric) = [(117.0, 256.0), (86.7, 512.0), (130.0, 300.0)][i % 3];
+            l.add(
+                "node.poll",
+                json!({"node": "a", "ok": true, "links": [{"neighbor": "b", "type": "RF",
+                    "snr": 20.0, "rx_rate": rx, "metric": metric}]}),
+                t,
+            );
+            t += 20 * 60_000;
+            i += 1;
+        }
+        // a month on, every hour is rolled up and the raw samples are gone
+        rollup(&l.conn, NOW + 31 * DAY).unwrap();
+        let raw: i64 = l
+            .conn
+            .query_row("SELECT count(*) FROM link_samples", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw, 0);
+        let h = hours(&l.conn, "a", "b", NOW - 3 * DAY, NOW).unwrap();
+        assert_eq!(h.len(), 72);
+        assert!(
+            h.iter()
+                .all(|h| h.rx_rate == Some(117.0) && h.metric == Some(300.0)),
+            "{:?}",
+            h[0]
+        );
+    }
+
+    #[test]
+    fn a_database_made_before_link_rates_keeps_working() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE link_hours (node TEXT NOT NULL, neighbor TEXT NOT NULL,
+                 hour INTEGER NOT NULL, n INTEGER NOT NULL, snr REAL, snr_p10 REAL, snr_p90 REAL,
+                 quality REAL, nquality REAL, noise REAL, PRIMARY KEY (node, neighbor, hour))",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO link_hours VALUES ('a', 'b', ?1, 4, 20.0, 19.0, 21.0, 95.0, 94.0, -95.0)",
+            [NOW - 2 * DAY],
+        )
+        .unwrap();
+        init_db(&conn, &[&Mesh, &Notes]).unwrap();
+        let h = hours(&conn, "a", "b", NOW - 3 * DAY, NOW).unwrap();
+        assert_eq!((h.len(), h[0].snr, h[0].rx_rate), (1, Some(20.0), None));
+        rollup(&conn, NOW).unwrap();
+        assert_eq!(all_hours(&conn, NOW - 3 * DAY, NOW).unwrap().len(), 1);
+    }
+
+    fn rate_poll(l: &mut Fake, t: i64, rx: f64) {
+        l.add(
+            "node.poll",
+            json!({"node": "a", "ok": true, "links": [{"neighbor": "b", "type": "RF",
+                "snr": 20.0, "rx_rate": rx, "metric": 256.0}]}),
+            t,
+        );
+    }
+
+    fn rate_rows(conn: &Connection) -> i64 {
+        conn.query_row("SELECT count(*) FROM link_rates", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn an_upgrade_fills_in_rates_from_the_raw_samples_still_held() {
+        let mut l = Fake::new(vec![Box::new(Mesh), Box::new(Notes)]);
+        let mut t = NOW - 3 * DAY;
+        while t < NOW - 2 * DAY {
+            rate_poll(&mut l, t, 117.0);
+            t += 20 * 60_000;
+        }
+        // as rolled up by 0.1.0: hours without rates, one of them older than the raw samples
+        rollup(&l.conn, NOW).unwrap();
+        l.conn
+            .execute_batch("DELETE FROM link_rates; DELETE FROM link_rates_filled;")
+            .unwrap();
+        l.conn
+            .execute(
+                "INSERT INTO link_hours (node, neighbor, hour, n, snr) VALUES ('a', 'b', ?1, 3, 20.0)",
+                [NOW - 40 * DAY],
+            )
+            .unwrap();
+
+        rollup(&l.conn, NOW + HOUR).unwrap();
+        let h = hours(&l.conn, "a", "b", NOW - 41 * DAY, NOW).unwrap();
+        assert_eq!(h.len(), 25);
+        assert_eq!((h[0].hour, h[0].rx_rate), (NOW - 40 * DAY, None));
+        assert!(
+            h[1..]
+                .iter()
+                .all(|h| h.rx_rate == Some(117.0) && h.metric == Some(256.0)),
+            "{:?}",
+            h[1]
+        );
+        // only once: an hour that lost its rates later stays without
+        l.conn
+            .execute("DELETE FROM link_rates WHERE hour = ?1", [NOW - 3 * DAY])
+            .unwrap();
+        rollup(&l.conn, NOW + 2 * HOUR).unwrap();
+        assert_eq!(rate_rows(&l.conn), 23);
+    }
+
+    #[test]
+    fn rolling_an_hour_again_replaces_its_rates() {
+        let mut l = Fake::new(vec![Box::new(Mesh), Box::new(Notes)]);
+        let hour = NOW - 3 * DAY;
+        for k in 0..3 {
+            rate_poll(&mut l, hour + k * 10 * 60_000, 117.0);
+        }
+        rollup(&l.conn, NOW).unwrap();
+        let h = hours(&l.conn, "a", "b", hour, hour + HOUR).unwrap();
+        assert_eq!((h.len(), h[0].n, h[0].rx_rate), (1, 3, Some(117.0)));
+        // four more samples for that hour, late from a site that was cut off for a while
+        for k in 0..4 {
+            rate_poll(&mut l, hour + 35 * 60_000 + k * 5 * 60_000, 86.7);
+        }
+        rollup(&l.conn, NOW + HOUR).unwrap();
+        let h = hours(&l.conn, "a", "b", hour, hour + HOUR).unwrap();
+        assert_eq!((h.len(), h[0].n, h[0].rx_rate), (1, 7, Some(86.7)));
+        assert_eq!(rate_rows(&l.conn), 1);
     }
 }
