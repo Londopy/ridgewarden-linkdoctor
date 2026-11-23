@@ -17,13 +17,14 @@ use crate::history::{self, DAY, HOUR, Hour};
 const HISTORY_MS: i64 = 8 * DAY;
 /// drift is measured over at most this long, and from the last radio change if later
 const DRIFT_WINDOW: i64 = 30 * DAY;
-/// a drift fit needs this much history and this many hourly points
-const MIN_DRIFT_SPAN: i64 = 3 * DAY;
+/// a drift fit needs this much history and this many hourly points; over fewer days, a
+/// few good or bad days look just like a trend
+const MIN_DRIFT_SPAN: i64 = 7 * DAY;
 const MIN_DRIFT_HOURS: usize = 48;
+/// and most hours of the day it has readings for need this many of them
+const MIN_HOUR_READINGS: usize = 5;
 /// share of point pairs that must agree with the fitted direction
 const MIN_DRIFT_AGREEMENT: f64 = 0.65;
-/// the fit uses at most this many points, so pair counts stay small on long histories
-const MAX_FIT_POINTS: usize = 400;
 /// one-way and noise checks look at this much recent data
 const RECENT: i64 = 6 * HOUR;
 /// a step in SNR is looked for in this much history (since the last radio change)
@@ -52,7 +53,9 @@ pub struct Sample {
     pub nquality: Option<f64>,
     pub rtt: Option<f64>,
     pub tx_rate: Option<f64>,
+    pub rx_rate: Option<f64>,
     pub tx_fail: Option<f64>,
+    pub metric: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -147,7 +150,8 @@ pub struct Side {
 }
 
 /// A slow change in a link's SNR (or quality, for tunnels and DtD), fitted with the
-/// Theil-Sen estimator so a few odd readings or a rain fade don't drive it.
+/// Theil-Sen estimator so a few odd readings or a rain fade don't drive it, comparing
+/// each hour of the day only with the same hour on other days.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Drift {
     /// how much worse it gets per week; negative means improving
@@ -199,16 +203,27 @@ impl Step {
     }
 }
 
-/// Theil-Sen slope in units per day, with the share of point pairs whose slope has the
-/// same sign as the result.
-pub fn theil_sen(points: &[(i64, f64)]) -> Option<(f64, f64)> {
-    let step = points.len().div_ceil(MAX_FIT_POINTS).max(1);
-    let p: Vec<&(i64, f64)> = points.iter().step_by(step).collect();
-    let mut slopes = Vec::with_capacity(p.len() * p.len().saturating_sub(1) / 2);
-    for (i, a) in p.iter().enumerate() {
-        for b in &p[i + 1..] {
-            if b.0 > a.0 {
-                slopes.push((b.1 - a.1) / ((b.0 - a.0) as f64 / DAY as f64));
+/// Theil-Sen slope in units per day over pairs of readings from the same hour of the day
+/// (the seasonal Kendall slope of Hirsch, Slack and Smith, 1982, with the hour as the
+/// season), with the share of pairs whose slope has the same sign as the result. Many
+/// links swing between day and night, and paired across hours that swing outvotes a slow
+/// trend. The pairs grow with the square of the days given: `drift` passes at most
+/// `DRIFT_WINDOW` of hourly points, about 30 per hour and 10,000 pairs in all.
+pub fn theil_sen_by_hour(points: &[(i64, f64)]) -> Option<(f64, f64)> {
+    let mut by_hour: BTreeMap<i64, Vec<(i64, f64)>> = BTreeMap::new();
+    for &(t, v) in points {
+        by_hour
+            .entry(t.rem_euclid(DAY) / HOUR)
+            .or_default()
+            .push((t, v));
+    }
+    let mut slopes = vec![];
+    for p in by_hour.values() {
+        for (i, a) in p.iter().enumerate() {
+            for b in &p[i + 1..] {
+                if b.0 > a.0 {
+                    slopes.push((b.1 - a.1) / ((b.0 - a.0) as f64 / DAY as f64));
+                }
             }
         }
     }
@@ -230,7 +245,16 @@ fn drift(hours: &[Hour], rf: bool, since: i64) -> Option<Drift> {
     if pts.len() < MIN_DRIFT_HOURS || last - first < MIN_DRIFT_SPAN {
         return None;
     }
-    let (slope, agreement) = theil_sen(&pts)?;
+    let mut per_hour = [0usize; 24];
+    for (t, _) in &pts {
+        per_hour[(t.rem_euclid(DAY) / HOUR) as usize] += 1;
+    }
+    let seen = per_hour.iter().filter(|n| **n > 0).count();
+    let full = per_hour.iter().filter(|n| **n >= MIN_HOUR_READINGS).count();
+    if full * 2 <= seen {
+        return None;
+    }
+    let (slope, agreement) = theil_sen_by_hour(&pts)?;
     Some(Drift {
         per_week: -slope * 7.0,
         total: -slope * (last - first) as f64 / DAY as f64,
@@ -516,8 +540,8 @@ fn load_polls(conn: &Connection, since: i64) -> Result<BTreeMap<String, Vec<Poll
 
 fn load_samples(conn: &Connection, since: i64) -> Result<BTreeMap<(String, String), Vec<Sample>>> {
     let mut st = conn.prepare(
-        "SELECT node, neighbor, ts, event_id, link_type, snr, signal, noise, quality, nquality, rtt, tx_rate, tx_fail
-         FROM link_samples WHERE ts > ?1 ORDER BY ts",
+        "SELECT node, neighbor, ts, event_id, link_type, snr, signal, noise, quality, nquality, rtt,
+         tx_rate, rx_rate, tx_fail, metric FROM link_samples WHERE ts > ?1 ORDER BY ts",
     )?;
     let mut out: BTreeMap<(String, String), Vec<Sample>> = BTreeMap::new();
     for r in st.query_map(params![since], |r| {
@@ -534,7 +558,9 @@ fn load_samples(conn: &Connection, since: i64) -> Result<BTreeMap<(String, Strin
                 nquality: r.get(9)?,
                 rtt: r.get(10)?,
                 tx_rate: r.get(11)?,
-                tx_fail: r.get(12)?,
+                rx_rate: r.get(12)?,
+                tx_fail: r.get(13)?,
+                metric: r.get(14)?,
             },
         ))
     })? {
@@ -870,14 +896,28 @@ pub struct Topology {
 
 /// Build the live graph from links that are up and find the single points of failure.
 pub fn topology(pairs: &[PairView], sites: &BTreeSet<String>, anchor: Option<&str>) -> Topology {
+    // links with no fresh data are assumed to still be there: "we don't know" must not
+    // turn into "it's broken" in a list of single points of failure
+    let live = pairs
+        .iter()
+        .filter(|p| p.state != LinkState::Down)
+        .map(|p| (p.a.as_str(), p.b.as_str()));
+    topology_of(live, sites, anchor)
+}
+
+/// The graph of `links` between `sites`, and its single points of failure seen from
+/// `anchor`.
+pub fn topology_of<'a>(
+    links: impl IntoIterator<Item = (&'a str, &'a str)>,
+    sites: &BTreeSet<String>,
+    anchor: Option<&str>,
+) -> Topology {
     let mut g = Graph::default();
     for s in sites {
         g.add_node(s);
     }
-    // links with no fresh data are assumed to still be there: "we don't know" must not
-    // turn into "it's broken" in a list of single points of failure
-    for p in pairs.iter().filter(|p| p.state != LinkState::Down) {
-        g.add_edge(&p.a, &p.b);
+    for (a, b) in links {
+        g.add_edge(a, b);
     }
     let (aps, bridges) = g.cut_points();
     let no_nodes: BTreeSet<String> = BTreeSet::new();
@@ -1101,6 +1141,24 @@ pub fn workday(pairs: &[PairView], nodes: &[NodeAlert], topo: &Topology) -> Vec<
     visits
 }
 
+/// Whether a failure (of site `gone`, or of a link when None) surely cuts off `cut`. Each
+/// site that is polled lists all its links, so a link nobody reports can only run between
+/// two sites that aren't; with one on each side, the cut may not be real. A site already
+/// cut off doesn't count on the far side: a link to it leads nowhere.
+pub fn sure(
+    topo: &Topology,
+    cut: &BTreeSet<String>,
+    gone: Option<&str>,
+    observed: &BTreeSet<String>,
+) -> bool {
+    let unseen = |n: &String| !observed.contains(n);
+    let mut rest = topo
+        .graph
+        .nodes()
+        .filter(|n| !cut.contains(*n) && gone != Some(n.as_str()) && !topo.cut_now.contains(*n));
+    !(cut.iter().any(unseen) && rest.any(unseen))
+}
+
 /// Sites now cut off that would be reachable again if the a-b link came back.
 pub fn restored_by(topo: &Topology, a: &str, b: &str) -> BTreeSet<String> {
     let mut g = topo.graph.clone();
@@ -1235,6 +1293,118 @@ mod tests {
     }
 
     #[test]
+    fn a_daily_swing_does_not_hide_drift() {
+        let mut l = log();
+        // 8 dB between night and day, as on a path that fades in the afternoon; a-b also
+        // loses 4 dB a week under it, a-c doesn't
+        let mut t = NOW - 8 * DAY;
+        while t <= NOW {
+            let hod = (t.rem_euclid(DAY) / HOUR) as f64;
+            let swing = 4.0 * (std::f64::consts::TAU * (hod - 3.0) / 24.0).cos();
+            let lost = 4.0 / 7.0 * (t - (NOW - 8 * DAY)) as f64 / DAY as f64;
+            poll(
+                &mut l,
+                t,
+                "a",
+                &[("b", 25.0 + swing - lost), ("c", 22.0 + swing)],
+            );
+            t += 30 * MIN;
+        }
+        let p = analyze_now(&l);
+        let ab = p.iter().find(|p| p.b == "b").unwrap();
+        assert!(
+            ab.alerts.iter().any(|a| a.kind == AlertKind::Drift),
+            "{:?}",
+            ab.sides[0].drift
+        );
+        let d = ab.sides[0].drift.as_ref().unwrap();
+        assert!((d.per_week - 4.0).abs() < 0.2, "{d:?}");
+        let ac = p.iter().find(|p| p.b == "c").unwrap();
+        assert!(ac.alerts.is_empty(), "{:?}", ac.alerts);
+        assert!(ac.sides[0].drift.as_ref().unwrap().per_week.abs() < 0.2);
+    }
+
+    /// Half-hourly polls of a-b for `days` up to NOW: 25 dB moved by one offset a day (good
+    /// and bad propagation), losing `per_week` dB a week, under a swing between night and day.
+    fn days_of(l: &mut Fake, days: i64, offsets: &[f64], per_week: f64) {
+        let start = NOW - days * DAY;
+        let (mut t, mut i) = (start, 0);
+        while t <= NOW {
+            let day = ((t - start) / DAY) as usize;
+            let hod = (t.rem_euclid(DAY) / HOUR) as f64;
+            let swing = 4.0 * (std::f64::consts::TAU * (hod - 3.0) / 24.0).cos();
+            let lost = per_week / 7.0 * (t - start) as f64 / DAY as f64;
+            let jitter = 0.15 * (i as f64 * 1.7).sin();
+            let snr = 25.0 + offsets[day.min(offsets.len() - 1)] - lost + swing + jitter;
+            poll(l, t, "a", &[("b", snr)]);
+            t += 30 * MIN;
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn a_few_days_of_good_and_bad_propagation_are_not_drift() {
+        // each day about a dB below the one before: a slow loss or a run of weather, and
+        // four days can't tell which
+        let mut l = log();
+        days_of(&mut l, 4, &[0.9, 0.0, -0.7, -1.5], 0.0);
+        let p = analyze_now(&l);
+        assert!(p[0].sides[0].drift.is_none(), "{:?}", p[0].sides[0].drift);
+        assert!(p[0].alerts.is_empty(), "{:?}", p[0].alerts);
+    }
+
+    #[test]
+    fn a_real_loss_is_caught_through_good_and_bad_days() {
+        let offsets = [0.8, -0.9, 0.4, -0.5, 1.0, -0.7, 0.2, -1.0, 0.6, -0.3, 0.5];
+        let mut l = log();
+        days_of(&mut l, 10, &offsets, 4.0);
+        let p = analyze_now(&l);
+        let d = p[0].sides[0].drift.as_ref().unwrap();
+        assert!(
+            p[0].alerts.iter().any(|a| a.kind == AlertKind::Drift),
+            "{d:?}"
+        );
+        assert!((d.per_week - 4.0).abs() < 1.0, "{d:?}");
+        let mut l = log();
+        days_of(&mut l, 10, &offsets, 0.0);
+        let p = analyze_now(&l);
+        assert!(p[0].alerts.is_empty(), "{:?}", p[0].sides[0].drift);
+    }
+
+    #[test]
+    fn a_fit_needs_several_readings_at_most_hours_of_the_day() {
+        // eight days of a steady loss, read six times a day at different hours each day:
+        // every hour of the day has only two readings to compare
+        let mut l = log();
+        let start = NOW - 9 * DAY;
+        for d in 0..8 {
+            for k in 0..6 {
+                let t = start + d * DAY + d * HOUR + k * 4 * HOUR;
+                let snr = 25.0 - 4.0 / 7.0 * (t - start) as f64 / DAY as f64;
+                poll(&mut l, t, "a", &[("b", snr)]);
+            }
+        }
+        let p = analyze_now(&l);
+        assert!(p[0].sides[0].drift.is_none(), "{:?}", p[0].sides[0].drift);
+    }
+
+    #[test]
+    fn a_site_already_cut_off_does_not_make_a_cut_unsure() {
+        // a - b - c seen from a; c and d don't report their own links, and d is cut off
+        let sites: BTreeSet<String> = ["a", "b", "c", "d"].map(String::from).into();
+        let observed: BTreeSet<String> = ["a", "b"].map(String::from).into();
+        let cut: BTreeSet<String> = ["c".to_string()].into();
+        let topo = topology_of([("a", "b"), ("b", "c")], &sites, Some("a"));
+        assert!(
+            sure(&topo, &cut, Some("b"), &observed),
+            "a link from c to d would lead nowhere"
+        );
+        // with d reachable, a link nobody reports between c and d could be a second path
+        let topo = topology_of([("a", "b"), ("b", "c"), ("a", "d")], &sites, Some("a"));
+        assert!(!sure(&topo, &cut, Some("b"), &observed));
+    }
+
+    #[test]
     fn theil_sen_shrugs_off_outliers() {
         let mut pts: Vec<(i64, f64)> = (0..100)
             .map(|i| (i * HOUR, 20.0 - i as f64 / 24.0))
@@ -1243,7 +1413,7 @@ mod tests {
         pts[40].1 = -5.0;
         pts[41].1 = -3.0;
         pts[70].1 = 60.0;
-        let (slope, agree) = theil_sen(&pts).unwrap();
+        let (slope, agree) = theil_sen_by_hour(&pts).unwrap();
         assert!((slope + 1.0).abs() < 0.01, "{slope}");
         assert!(agree > 0.9);
     }
