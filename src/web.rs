@@ -133,6 +133,14 @@ fn opt(v: Option<f64>, unit: &str) -> String {
         .unwrap_or_else(|| "&ndash;".into())
 }
 
+/// A data rate: radios' slower rates have a fraction (6.5, 86.7), the faster ones don't.
+fn rate(v: Option<f64>) -> String {
+    match v {
+        Some(x) if x < 100.0 => format!("{x:.1} Mbps"),
+        _ => opt(v, " Mbps"),
+    }
+}
+
 /// Percent-encode a query value.
 fn enc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
@@ -146,12 +154,17 @@ fn enc(s: &str) -> String {
     o
 }
 
-fn names(app: &App, sites: &BTreeSet<String>) -> String {
-    sites
-        .iter()
-        .map(|n| app.cfg.label(n))
-        .collect::<Vec<_>>()
-        .join(", ")
+/// Items as a sentence would list them: "A, B and C".
+pub(crate) fn and_list(mut v: Vec<String>) -> String {
+    match v.pop() {
+        Some(last) if !v.is_empty() => format!("{} and {last}", v.join(", ")),
+        last => last.unwrap_or_default(),
+    }
+}
+
+/// Site labels as a sentence would list them.
+pub(crate) fn names(app: &App, sites: &BTreeSet<String>) -> String {
+    and_list(sites.iter().map(|n| app.cfg.label(n)).collect())
 }
 
 /// A workday line in words, with site labels.
@@ -274,7 +287,11 @@ fn workday_html(app: &App, v: &View) -> String {
 
 /// The worst problem showing on a site (its links or itself) or on one link, 0 to 3,
 /// with what it is. A weak link counts as 1.5, as on the workday list.
-fn trouble(v: &View, site: Option<&str>, link: Option<&Edge>) -> (f64, Vec<&'static str>) {
+pub(crate) fn trouble(
+    v: &View,
+    site: Option<&str>,
+    link: Option<&Edge>,
+) -> (f64, Vec<&'static str>) {
     let mut sev: f64 = 0.0;
     let mut what = BTreeSet::new();
     let alerts = v
@@ -653,8 +670,19 @@ async fn link_page(
             None,
         ));
     }
+    // only radio links have a rate, and only Babel firmware a metric
+    let rx = lines(|h| h.rx_rate, "receive rate from");
+    if rx.iter().any(|l| !l.points.is_empty()) {
+        b.push_str("<h2>Data rate</h2><p class=\"mute small\">The rate each end receives the other at, as its radio reports it. Radios step down to slower rates as a link weakens.</p>");
+        b.push_str(&chart("Receive rate at each end", "Mbps", rx, None));
+    }
+    let metric = lines(|h| h.metric, "Babel metric for");
+    if metric.iter().any(|l| !l.points.is_empty()) {
+        b.push_str("<h2>Babel metric</h2><p class=\"mute small\">Babel's routing metric at each end for the cheapest route through the other. Lower is better; it rises when Babel rates the link worse.</p>");
+        b.push_str(&chart("Babel metric at each end", "", metric, None));
+    }
 
-    b.push_str("<h2>Each end</h2><div class=wrap><table><tr><th>End</th><th>Hears at</th><th>Quality (theirs)</th><th>Drops in 24 h</th><th>Trend</th></tr>");
+    b.push_str("<h2>Each end</h2><div class=wrap><table><tr><th>End</th><th>Hears at</th><th>Quality (theirs)</th><th>Drops in 24 h</th><th>Trend</th><th>Receive rate</th><th>Babel metric</th></tr>");
     for s in &p.sides {
         let latest = s.latest.as_ref();
         let trend = match &s.drift {
@@ -673,7 +701,7 @@ async fn link_page(
         };
         let _ = write!(
             b,
-            "<tr><td>{}</td><td>{}</td><td>{} ({})</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{} ({})</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             l(&s.node),
             opt(latest.and_then(|x| x.snr), " dB"),
             opt(latest.and_then(|x| x.quality), "%"),
@@ -683,7 +711,9 @@ async fn link_page(
             } else {
                 format!("{} ({} left out)", s.drops_24h, s.skipped_24h.len())
             },
-            esc(&trend)
+            esc(&trend),
+            rate(latest.and_then(|x| x.rx_rate)),
+            opt(latest.and_then(|x| x.metric), ""),
         );
     }
     b.push_str("</table></div>");
@@ -1058,6 +1088,8 @@ async fn links_json(State(app): State<Arc<App>>) -> Result<Json<Value>, Fail> {
                 })).collect::<Vec<_>>(),
                 "ends": p.sides.iter().map(|s| json!({
                     "node": s.node,
+                    "rx_rate": s.latest.as_ref().and_then(|x| x.rx_rate),
+                    "metric": s.latest.as_ref().and_then(|x| x.metric),
                     "drops_24h": s.drops_24h,
                     "skipped_24h": s.skipped_24h.iter().map(|k| format!("{k:?}")).collect::<Vec<_>>(),
                     "step": s.step.as_ref().map(|st| json!({
@@ -1116,6 +1148,8 @@ mod tests {
             quality: None,
             nquality: None,
             noise: None,
+            rx_rate: None,
+            metric: None,
         }
     }
 
@@ -1126,5 +1160,65 @@ mod tests {
             .collect();
         assert_eq!(series(&hours, DAY, |h| h.snr), vec![(0, 10.0), (DAY, 20.0)]);
         assert_eq!(series(&hours, HOUR, |h| h.snr).len(), 48);
+    }
+
+    /// The page for the link between a and `b`.
+    async fn link_html(app: &Arc<App>, b: &str) -> String {
+        let q = HashMap::from([("a".to_string(), "a".to_string()), ("b".into(), b.into())]);
+        let Ok(r) = link_page(State(app.clone()), Query(q)).await else {
+            panic!("no page for the a - {b} link");
+        };
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn link_pages_show_receive_rate_and_babel_metric_where_the_radios_report_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(crate::tests::app(dir.path(), ""));
+        *app.here.lock().unwrap() = Some("a".into());
+        let polls = [
+            (
+                "a",
+                json!([{"neighbor": "b", "type": "RF", "snr": 25.0, "quality": 95.0,
+                    "rx_rate": 117.0, "metric": 256.0},
+                    {"neighbor": "c", "type": "DTD", "quality": 100.0}]),
+            ),
+            (
+                "b",
+                json!([{"neighbor": "a", "type": "RF", "snr": 24.0, "quality": 94.0,
+                    "rx_rate": 86.7, "metric": 300.0}]),
+            ),
+            (
+                "c",
+                json!([{"neighbor": "a", "type": "DTD", "quality": 100.0}]),
+            ),
+        ];
+        for ago in [20, 10] {
+            for (node, links) in &polls {
+                crate::tests::add(
+                    &app,
+                    "node.poll",
+                    json!({"node": node, "ok": true, "links": links}),
+                    now_ms() - ago * 60_000,
+                );
+            }
+        }
+        let ab = link_html(&app, "b").await;
+        assert!(
+            ab.contains("<h2>Data rate</h2>") && ab.contains("<h2>Babel metric</h2>"),
+            "{ab}"
+        );
+        assert!(ab.contains("<td>117 Mbps</td><td>256</td></tr>"), "{ab}");
+        assert!(ab.contains("<td>86.7 Mbps</td><td>300</td></tr>"), "{ab}");
+        // a DtD cable has neither
+        let ac = link_html(&app, "c").await;
+        assert!(
+            !ac.contains("<h2>Data rate</h2>") && !ac.contains("<h2>Babel metric</h2>"),
+            "{ac}"
+        );
+        assert!(ac.contains("<td>&ndash;</td><td>&ndash;</td></tr>"), "{ac}");
     }
 }

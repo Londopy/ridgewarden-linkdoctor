@@ -2,6 +2,10 @@
 //! analysis round notes every finding (an alert on a link or at a site); one unseen for
 //! `GAP` starts a new episode when it comes back. From that: how many lost links had a
 //! warning first, and whether the problems at a site cleared after a visit was noted.
+//! Also what some alerts must remember between rounds: aim steps, and how long each single
+//! point of failure has been one.
+
+use std::collections::BTreeSet;
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -24,7 +28,60 @@ CREATE TABLE IF NOT EXISTS aim_steps (
     before REAL NOT NULL,
     at     INTEGER NOT NULL,
     PRIMARY KEY (a, b)
+);
+CREATE TABLE IF NOT EXISTS spof_seen (
+    key      TEXT PRIMARY KEY,
+    first_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS spof_start (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    ms INTEGER NOT NULL
 );";
+
+/// A single point of failure's alert goes out once it has lasted this long, so a link that
+/// drops for a few minutes doesn't raise one for everything it leaves hanging.
+pub const SPOF_HOLD: i64 = HOUR;
+
+/// Note which single points of failure there are now, and return those whose alert may go
+/// out: the ones that have lasted `SPOF_HOLD`, except those first seen in the app's first
+/// `SPOF_HOLD` (after an install, an upgrade or lost data), which were there before it
+/// looked and only show on the page. One that is gone keeps its row while `keep` says its
+/// alert stays open, so failing and coming back doesn't start its clock again.
+pub fn spofs_held(
+    conn: &Connection,
+    now_keys: &BTreeSet<String>,
+    keep: impl Fn(&str) -> bool,
+    now: i64,
+) -> Result<BTreeSet<String>> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT OR IGNORE INTO spof_start (id, ms) VALUES (1, ?1)",
+        params![now],
+    )?;
+    let start: i64 = tx.query_row("SELECT ms FROM spof_start", [], |r| r.get(0))?;
+    for k in now_keys {
+        tx.execute(
+            "INSERT OR IGNORE INTO spof_seen (key, first_ms) VALUES (?1, ?2)",
+            params![k, now],
+        )?;
+    }
+    let seen: Vec<(String, i64)> = tx
+        .prepare("SELECT key, first_ms FROM spof_seen")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut out = BTreeSet::new();
+    for (k, first) in seen {
+        if now_keys.contains(&k) {
+            if first >= start + SPOF_HOLD && now - first >= SPOF_HOLD {
+                out.insert(k);
+            }
+        } else if !keep(&k) {
+            tx.execute("DELETE FROM spof_seen WHERE key = ?1", params![k])?;
+        }
+    }
+    tx.commit()?;
+    Ok(out)
+}
 
 /// long enough that restarting the app or the box doesn't split one problem in two
 const GAP: i64 = 6 * HOUR;
@@ -192,6 +249,7 @@ mod tests {
     use serde_json::json;
 
     const T: i64 = 1_800_000_000_000;
+    const MIN: i64 = 60_000;
 
     fn found(a: &str, b: &str, k: AlertKind) -> Finding {
         (a.into(), b.into(), k)
@@ -201,6 +259,33 @@ mod tests {
         let f = Fake::new(vec![Box::new(Notes)]);
         f.conn.execute_batch(SCHEMA).unwrap();
         f
+    }
+
+    #[test]
+    fn single_points_of_failure_wait_an_hour_and_those_already_there_stay_quiet() {
+        let f = db();
+        let held = |keys: &[&str], keep: &[&str], t: i64| {
+            let keys = keys.iter().map(|k| k.to_string()).collect();
+            spofs_held(&f.conn, &keys, |k| keep.contains(&k), t)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let no: [&str; 0] = [];
+        // the app's first look, and the rest of its first hour: there before it looked
+        assert!(held(&["x"], &no, T).is_empty());
+        assert!(held(&["x", "y"], &no, T + 40 * MIN).is_empty());
+        // a new one after that goes out once it has lasted an hour
+        assert!(held(&["x", "y", "z"], &no, T + 2 * HOUR).is_empty());
+        assert!(held(&["x", "y", "z"], &no, T + 2 * HOUR + 59 * MIN).is_empty());
+        assert_eq!(held(&["x", "y", "z"], &no, T + 3 * HOUR), ["z"]);
+        // gone for a while but its alert kept open (it failed): its clock goes on
+        assert!(held(&["x", "y"], &["z"], T + 4 * HOUR).is_empty());
+        assert_eq!(held(&["x", "y", "z"], &no, T + 5 * HOUR), ["z"]);
+        // gone for good: back later, it is new, even one that was there at the start
+        held(&[], &no, T + 6 * HOUR);
+        assert!(held(&["x", "z"], &no, T + 7 * HOUR).is_empty());
+        assert_eq!(held(&["x", "z"], &no, T + 8 * HOUR), ["x", "z"]);
     }
 
     #[test]

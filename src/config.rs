@@ -27,7 +27,7 @@ pub struct Config {
     pub fresh_s: u64,
     #[serde(default)]
     pub links: LinksCfg,
-    /// friendly site names: node name -> label, e.g. "n0call-cuesta" = "Cuesta Peak"
+    /// friendly site names: node name -> label, e.g. "tst-cuesta" = "Cuesta Peak"
     #[serde(default)]
     pub site_names: BTreeMap<String, String>,
     #[serde(default)]
@@ -138,6 +138,10 @@ pub struct LinksCfg {
     /// how far below the planner's prediction a link may measure before it goes on the workday list
     #[serde(default = "d_below_plan")]
     pub below_plan_db: f64,
+    /// a site or link whose failure would cut off at least this many sites gets a standing
+    /// alert as a single point of failure; 0 for none
+    #[serde(default = "d_spof_sites")]
+    pub spof_sites: usize,
 }
 
 fn d_core_url() -> String {
@@ -173,6 +177,9 @@ fn d_aim_step() -> f64 {
 fn d_below_plan() -> f64 {
     10.0
 }
+fn d_spof_sites() -> usize {
+    1
+}
 fn d_nws() -> String {
     "https://api.weather.gov".into()
 }
@@ -196,6 +203,7 @@ impl Default for LinksCfg {
             noise_rise_db: d_noise_rise(),
             aim_step_db: d_aim_step(),
             below_plan_db: d_below_plan(),
+            spof_sites: d_spof_sites(),
         }
     }
 }
@@ -255,9 +263,10 @@ one_way_db = 10.0      # SNR gap between the two ends that counts as one-way
 noise_rise_db = 6.0    # noise floor above the usual for that hour of day
 aim_step_db = 6.0      # SNR step down that stays a day with a steady noise floor: antenna aim
 below_plan_db = 10.0   # this far below the planner's prediction goes on the workday list
+spof_sites = 1         # a failure cutting off this many sites gets a standing alert; 0 for none
 
 [site_names]
-# "n0call-cuesta" = "Cuesta Peak"
+# "tst-cuesta" = "Cuesta Peak"
 
 # Check the weather before a drift or aim alert goes out: rain near either end holds it
 # until it has been dry for dry_hours. Either source is enough; both is better.
@@ -272,14 +281,14 @@ feed = true
 # app_url = "http://127.0.0.1:8801"
 dry_hours = 24          # 1 to 48
 # [weather.stations]
-# "n0call-cuesta" = "KSBP"
+# "tst-cuesta" = "KSBP"
 
 # Alerts: set these up on one site only, or every site sends the same alert.
 [alerts]
 # ntfy = "http://10.1.2.3/mesh-alerts"
 # discord = "https://discord.com/api/webhooks/..."
 # webhooks = []
-# public_url = "http://n0call-pi.local.mesh:8792"
+# public_url = "http://tst-pi.local.mesh:8792"
 # quiet_hours = "22-6"
 # repeat_hours = 12
 
@@ -297,7 +306,7 @@ dry_hours = 24          # 1 to 48
 # note = "tower work"
 
 # [[alerts.silence]]
-# matches = "n0call-lopez"
+# matches = "tst-lopez"
 # reason = "known weak path, waiting on a new dish"
 # review = "2027-01-31"
 "#;
@@ -332,6 +341,6 @@ mod tests {
         .unwrap();
         c.weather.validate().unwrap();
         c.alerts.validate().unwrap();
-        assert_eq!(c.weather.station("n0call-cuesta"), Some("KSBP"));
+        assert_eq!(c.weather.station("tst-cuesta"), Some("KSBP"));
     }
 }

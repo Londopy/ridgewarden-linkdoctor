@@ -1,10 +1,11 @@
 //! What the planner (spec 03) expects each link to measure, so a link can be judged
 //! against its path and not only against its own past: "should be 25 dB, measures 18".
 //!
-//! The planner doesn't publish predictions yet. This reads the event it would publish,
-//! `planner.prediction`, in the main log since a prediction should outlast telemetry:
+//! The planner publishes a prediction for each measured RF link as a `planner.prediction`
+//! event, in the main log since a prediction should outlast telemetry:
 //! `{"a": "tst-cuesta", "b": "tst-madonna", "snr_db": 25.0, "model": "ITM",
-//! "calibrated": true}`, with `model` and `calibrated` optional. The newest prediction for a link replaces older ones.
+//! "calibrated": true}`, with `model` and `calibrated` optional here. The newest
+//! prediction for a link replaces older ones.
 
 use std::collections::BTreeMap;
 

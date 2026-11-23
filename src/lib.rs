@@ -11,6 +11,7 @@ pub mod expect;
 pub mod history;
 pub mod links;
 pub mod record;
+pub mod spof;
 pub mod upgrade;
 pub mod weather;
 pub mod web;
@@ -117,8 +118,9 @@ impl App {
 
 /// What's worth telling someone about right now. Drift and aim alerts the weather
 /// holds back are left out; links below the planner's prediction go on the workday
-/// list, not out as alerts.
-pub fn active_alerts(app: &App, v: &web::View) -> Vec<Alert> {
+/// list, not out as alerts. Single points of failure get standing alerts, those in
+/// `spofs`, and a lost link's alert names the ones it leaves until it is back.
+pub fn active_alerts(app: &App, v: &web::View, spofs: &spof::Spofs) -> Vec<Alert> {
     let l = |n: &str| app.cfg.label(n);
     let mut out = vec![];
     for p in &v.pairs {
@@ -142,6 +144,11 @@ pub fn active_alerts(app: &App, v: &web::View) -> Vec<Alert> {
                     text = format!("{text} {}", c.note);
                 }
             }
+            if a.kind == AlertKind::Loss
+                && let Some(note) = spofs.loss_note(&p.edge())
+            {
+                text = format!("{text} {note}");
+            }
             out.push(Alert {
                 key: alert_key(&p.a, &p.b, a.kind),
                 severity,
@@ -158,6 +165,7 @@ pub fn active_alerts(app: &App, v: &web::View) -> Vec<Alert> {
             text: n.alert.text.clone(),
         });
     }
+    out.extend(spofs.alerts.values().cloned());
     out
 }
 
@@ -243,10 +251,18 @@ fn findings(v: &web::View) -> Vec<record::Finding> {
 async fn alert_round(app: &App) -> Result<usize> {
     let here = app.here().await;
     let v = app.view(&here)?;
-    let active = active_alerts(app, &v);
+    let mut spofs = spof::Spofs::new(app, &v);
+    let held = record::spofs_held(
+        &app.db(),
+        &spofs.alerts.keys().cloned().collect(),
+        |k| spofs.stays(&v, k),
+        v.now,
+    )?;
+    spofs.alerts.retain(|k, _| held.contains(k));
+    let active = active_alerts(app, &v, &spofs);
     record::note(&app.db(), &findings(&v), v.now)?;
     let aims = aims_off(app, &v)?;
-    let keep = |k: &str| keep_open(&v, &aims, k);
+    let keep = |k: &str| keep_open(&v, &aims, k) || spofs.stays(&v, k);
     alerts::run(
         &app.http,
         &app.db,
@@ -301,11 +317,11 @@ mod tests {
     use ridgewarden_client::mesh::testing::Fake;
     use serde_json::json;
 
-    fn app(dir: &std::path::Path, weather: &str) -> App {
+    pub(crate) fn app(dir: &std::path::Path, extra: &str) -> App {
         let text = format!(
             "core_url = \"http://127.0.0.1:9\"
 data_dir = {:?}
-{weather}",
+{extra}",
             dir.display().to_string()
         );
         App::new(toml::from_str(&text).unwrap(), false).unwrap()
@@ -341,7 +357,8 @@ data_dir = {:?}
     }
 
     fn drift(app: &App) -> Option<Alert> {
-        active_alerts(app, &app.view("a").unwrap())
+        let v = app.view("a").unwrap();
+        active_alerts(app, &v, &spof::Spofs::new(app, &v))
             .into_iter()
             .find(|a| a.key == "link a|b Drift")
     }
@@ -411,7 +428,7 @@ user_agent = \"test (ops@example.org)\"",
         );
     }
 
-    fn add(app: &App, kind: &str, payload: serde_json::Value, t: i64) {
+    pub(crate) fn add(app: &App, kind: &str, payload: serde_json::Value, t: i64) {
         let e = Fake::new(vec![]).add(kind, payload, t);
         let db = app.db();
         let tx = db.unchecked_transaction().unwrap();
@@ -441,7 +458,7 @@ user_agent = \"test (ops@example.org)\"",
                 .any(|x| x.kind == AlertKind::BelowPlan)
         );
         assert!(
-            active_alerts(&a, &v)
+            active_alerts(&a, &v, &spof::Spofs::new(&a, &v))
                 .iter()
                 .all(|x| !x.key.ends_with("BelowPlan"))
         );
